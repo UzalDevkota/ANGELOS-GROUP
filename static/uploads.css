@@ -1,0 +1,12 @@
+.upload-heading { margin-top: 26px; }
+.upload-heading h3 { margin-bottom: 6px; }
+.upload-heading p { margin-bottom: 4px; font-size: 12px; }
+.candidate-upload-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+.candidate-upload-box { margin-top: 0; border: 1px solid #e6edf2; align-content: start; min-width: 0; }
+.candidate-upload-box > label:first-of-type { color: #304c64; font-size: 13px; }
+.candidate-upload-box input[type=file] { width: 100%; font-size: 12px; }
+.candidate-upload-box .check { color: #65798b; font-size: 11px; }
+.video-preview { padding: 4px 0 17px 50px; }
+.video-preview video { display: block; width: min(100%, 560px); max-height: 340px; background: #102237; border-radius: 6px; }
+.video-help { color: #697f92; font-size: 12px; line-height: 1.5; margin: 8px 0 0; }
+@media (max-width: 600px) { .candidate-upload-grid { grid-template-columns: 1fr; } .video-preview { padding-left: 0; } }

@@ -1,0 +1,17 @@
+# Local runtime data, database, secret key, and uploaded candidate documents
+data/
+*.sqlite3
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# macOS / Windows / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
