@@ -10,6 +10,7 @@
 
 **A multi-role overseas recruitment, candidate pipeline, document vault, and placement tracking platform built with Python, Flask, Waitress, and SQLite.**
 
+[![Version](https://img.shields.io/badge/Version-v1.2.0-7BC5A3?style=for-the-badge)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.12%2B-173B59?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Flask](https://img.shields.io/badge/Flask-3.1.0-173B59?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
 [![Waitress](https://img.shields.io/badge/Waitress-3.0.2-7BC5A3?style=for-the-badge)](https://docs.pylonsproject.org/projects/waitress/)
@@ -270,6 +271,9 @@ Then open **http://127.0.0.1:8765** in your browser. On first launch, `app.py` a
 ```text
 Recruitment-Platform/
 ├── app.py                          # Main Flask application, SQLite schema, security middleware & Waitress server
+├── VERSION                         # Current semantic version (e.g. 1.2.0)
+├── CHANGELOG.md                    # Release history and versioned change log
+├── AGENTS.md                       # Persistent project workflow rules (including GitHub versioning)
 ├── Dockerfile                      # Production container image (non-root user + /healthz healthcheck)
 ├── DEPLOYMENT.md                   # Production deployment & Nginx/HTTPS/Docker hardening guide
 ├── .env.example                    # Environment configuration template for production deployments
