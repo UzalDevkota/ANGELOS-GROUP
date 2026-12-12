@@ -269,7 +269,10 @@ Then open **http://127.0.0.1:8765** in your browser. On first launch, `app.py` a
 
 ```text
 Recruitment-Platform/
-├── app.py                          # Main Flask application, SQLite schema, routes & Waitress server
+├── app.py                          # Main Flask application, SQLite schema, security middleware & Waitress server
+├── Dockerfile                      # Production container image (non-root user + /healthz healthcheck)
+├── DEPLOYMENT.md                   # Production deployment & Nginx/HTTPS/Docker hardening guide
+├── .env.example                    # Environment configuration template for production deployments
 ├── requirements.txt                # Python dependencies for macOS/Linux/venv setups
 ├── Start recruitment platform.cmd  # Windows one-click launcher using bundled runtime/
 ├── README.md                       # Project documentation, cover banner, icons & Mermaid flowcharts
@@ -280,7 +283,7 @@ Recruitment-Platform/
 ├── static/
 │   ├── angelos-logo.png            # Official Angelos Group logo
 │   ├── app.js                      # Delete confirmation & video playback error handling
-│   ├── branding.css                # Logo framing & testing notice banner styles
+│   ├── branding.css                # Logo framing, honeypot & testing notice banner styles
 │   ├── cv.css                      # Print-friendly CV layout styles
 │   ├── style.css                   # Core design system & responsive workspace styles
 │   ├── uploads.css                 # Multi-category upload grid & HTML5 video player styles
@@ -298,14 +301,13 @@ Recruitment-Platform/
 ## Security & Production Readiness
 
 ### Built-in Controls
-- **CSRF Protection:** Every `POST` request validates a per-session `_csrf` token using constant-time `secrets.compare_digest`.
-- **Security Headers:** Sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, `Cache-Control: no-store`, and a strict `Content-Security-Policy`.
-- **Password & Session Hygiene:** PBKDF2/scrypt hashing via `werkzeug.security`, 10–128 character password policy, `HttpOnly` & `SameSite=Lax` session cookies (8-hour lifetime).
-- **Upload & Export Safety:** `secure_filename`, extension allowlist, atomic batch rollback on size/type errors, UUID storage outside webroot, and Excel formula-injection escaping on export.
+- **Production Mode (`APP_ENV=production`):** Disables demo seed accounts, hides the local testing banner, enforces a `>= 32`-char `SECRET_KEY` env var, bootstraps admin strictly from `ADMIN_EMAIL` / `ADMIN_PASSWORD`, and prevents stack-trace leaks on errors.
+- **CSRF & Same-Origin Protection:** Every `POST` request validates a per-session `_csrf` token via `secrets.compare_digest`, and `back()` verifies exact `urlsplit` host matching.
+- **Rate Limiting & Bot Guard:** SQLite-backed sliding-window limits on `/login/<kind>`, `/register/<kind>`, and `/contact` (plus a CSS honeypot field).
+- **Security Headers & Cookies:** Sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, `Cache-Control: no-store`, strict `Content-Security-Policy`, and `Strict-Transport-Security` + `__Host-` `Secure`/`HttpOnly`/`SameSite=Lax` cookies over HTTPS.
+- **Password & Session Hygiene:** PBKDF2/scrypt hashing, complexity policy (10–128 chars with 3 character classes or 14+ char passphrase), and `token_version` session invalidation on password change.
+- **Upload & Export Safety:** `secure_filename`, extension + **magic-byte signature** verification (`PDF`, `PNG`, `JPEG`, `DOC`, `DOCX`, `MP4`/`MOV`, `WEBM`), atomic batch rollback, UUID storage outside webroot, forced attachment download for `.doc`/`.docx`, and Excel formula-injection escaping.
+- **Reverse Proxy & Healthcheck:** `ProxyFix` support (`TRUST_PROXY=1`) and `GET /healthz` database readiness endpoint.
 
-### Required Before Public Deployment
-Before hosting online or storing real personal/passport records:
-1. Remove/replace demo seed credentials and enforce MFA, rate limiting, and account recovery.
-2. Deploy behind HTTPS with a managed, encrypted database and private object storage.
-3. Add server-side MIME/magic-byte inspection and antivirus/malware scanning for uploads.
-4. Implement formal data retention, consent, and deletion workflows compliant with applicable privacy laws.
+### Deploying to a Live Website
+See **[DEPLOYMENT.md](DEPLOYMENT.md)** and **[.env.example](.env.example)** for Docker, Nginx + Certbot HTTPS, Render/Railway/Fly.io setup, backup procedures, and privacy/antivirus recommendations before storing real personal records.

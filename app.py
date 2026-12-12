@@ -1,22 +1,55 @@
-import csv, io, os, secrets, sqlite3, uuid
+import csv, io, os, re, secrets, sqlite3, time, uuid, zipfile
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
-from flask import Flask, abort, flash, g, redirect, render_template, request, send_file, session, url_for
+from urllib.parse import urlsplit
+from flask import Flask, abort, flash, g, jsonify, redirect, render_template, request, send_file, session, url_for
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from openpyxl import Workbook
 
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT / 'data'
-DATA.mkdir(exist_ok=True)
+APP_ENV = os.environ.get('APP_ENV', 'development').strip().lower()
+IS_PROD = APP_ENV == 'production'
+FORCE_HTTPS = IS_PROD or os.environ.get('FORCE_HTTPS', '0') == '1'
+TRUST_PROXY = max(0, int(os.environ.get('TRUST_PROXY', '1' if IS_PROD else '0')))
+
+DATA = Path(os.environ.get('DATA_DIR', str(ROOT / 'data'))).resolve()
+DATA.mkdir(parents=True, exist_ok=True)
 FILES = DATA / 'private_files'
-FILES.mkdir(exist_ok=True)
+FILES.mkdir(parents=True, exist_ok=True)
 KEY = DATA / 'secret.key'
-if not KEY.exists(): KEY.write_text(secrets.token_hex(32), encoding='utf8')
+
+def load_secret_key():
+    env_key = os.environ.get('SECRET_KEY', '').strip()
+    if env_key:
+        if IS_PROD and len(env_key) < 32:
+            raise RuntimeError('SECRET_KEY must be at least 32 characters in production.')
+        return env_key
+    if IS_PROD:
+        raise RuntimeError('SECRET_KEY environment variable is required when APP_ENV=production.')
+    if not KEY.exists():
+        KEY.write_text(secrets.token_hex(32), encoding='utf8')
+        try:
+            os.chmod(KEY, 0o600)
+        except OSError:
+            pass
+    return KEY.read_text(encoding='utf8')
+
 app = Flask(__name__)
-app.secret_key = KEY.read_text(encoding='utf8')
-app.config.update(MAX_CONTENT_LENGTH=202 * 1024 * 1024, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', PERMANENT_SESSION_LIFETIME=timedelta(hours=8))
+app.secret_key = load_secret_key()
+if TRUST_PROXY:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=TRUST_PROXY, x_proto=TRUST_PROXY, x_host=TRUST_PROXY, x_port=TRUST_PROXY)
+
+app.config.update(
+    MAX_CONTENT_LENGTH=202 * 1024 * 1024,
+    SESSION_COOKIE_NAME='__Host-angelos_session' if FORCE_HTTPS else 'angelos_session',
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=FORCE_HTTPS,
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+)
 MAX_UPLOAD_FILE = 50 * 1024 * 1024
 MAX_UPLOAD_BATCH = 200 * 1024 * 1024
 MAX_UPLOAD_FILES = 10
@@ -24,13 +57,17 @@ DB = DATA / 'recruitment.sqlite3'
 STATUSES = ['Available', 'Pending', 'Selected', 'Hold']
 STAGES = ['Doc Process', 'Doc Received', 'Visa Issued', 'Candidates Arrived']
 CATEGORIES = ['Hospitality','Waiter / Waitress','Chef / Kitchen','Housekeeping','Bartender / Barista','Receptionist','Spa Therapist','Hairdresser','Sales','Warehouse','Construction','Electrician','Plumber','Factory','Agriculture','Domestic Worker','Driver','Security','Other']
+UPLOAD_CATEGORIES = ['CV', 'Passport', 'Photograph', 'Certificate', 'Experience letter', 'Education', 'Introduction video', 'Other']
 ALLOWED = {'pdf','doc','docx','jpg','jpeg','png','mp4','mov','webm'}
+INLINE_PREVIEW_ALLOWED = {'pdf','jpg','jpeg','png','mp4','mov','webm'}
+COMMON_WEAK_PASSWORDS = {'password123', 'password1234', '1234567890', 'qwerty12345', 'admin123456', 'angelos1234'}
 
 def connect():
     if 'db' not in g:
         g.db = sqlite3.connect(DB, timeout=15)
         g.db.row_factory = sqlite3.Row
         g.db.execute('PRAGMA foreign_keys=ON')
+        g.db.execute('PRAGMA busy_timeout=15000')
     return g.db
 
 def query(sql, args=(), one=False):
@@ -43,10 +80,11 @@ def run(sql,args=()):
 def now(): return datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
 
 def init():
-    con=sqlite3.connect(DB)
+    con=sqlite3.connect(DB, timeout=15)
     con.executescript('''
     PRAGMA foreign_keys=ON;
-    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL COLLATE NOCASE, password TEXT NOT NULL, role TEXT NOT NULL, name TEXT NOT NULL, phone TEXT DEFAULT '', active INTEGER DEFAULT 1, created TEXT NOT NULL);
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL COLLATE NOCASE, password TEXT NOT NULL, role TEXT NOT NULL, name TEXT NOT NULL, phone TEXT DEFAULT '', active INTEGER DEFAULT 1, token_version INTEGER NOT NULL DEFAULT 1, created TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS agencies(id INTEGER PRIMARY KEY, user_id INTEGER UNIQUE REFERENCES users(id), company TEXT NOT NULL, country TEXT DEFAULT '', address TEXT DEFAULT '', approved INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS candidates(id INTEGER PRIMARY KEY, user_id INTEGER UNIQUE REFERENCES users(id), code TEXT UNIQUE, name TEXT NOT NULL, phone TEXT, email TEXT COLLATE NOCASE, nationality TEXT, position TEXT, experience INTEGER DEFAULT 0, location TEXT DEFAULT '', dob TEXT DEFAULT '', gender TEXT DEFAULT '', previous_company TEXT DEFAULT '', skills TEXT DEFAULT '', languages TEXT DEFAULT '', salary TEXT DEFAULT '', passport_number TEXT DEFAULT '', status TEXT DEFAULT 'Available', approved INTEGER DEFAULT 0, active INTEGER DEFAULT 1, created TEXT NOT NULL);
     CREATE UNIQUE INDEX IF NOT EXISTS candidate_phone ON candidates(phone) WHERE phone IS NOT NULL AND phone != '';
@@ -59,28 +97,102 @@ def init():
     CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), text TEXT NOT NULL, created TEXT NOT NULL, seen INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, sender_id INTEGER REFERENCES users(id), recipient_id INTEGER REFERENCES users(id), body TEXT NOT NULL, created TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS contacts(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, phone TEXT, message TEXT NOT NULL, created TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS rate_limits(key TEXT PRIMARY KEY, count INTEGER NOT NULL, reset_at INTEGER NOT NULL);
     ''')
+    cols={r[1] for r in con.execute('PRAGMA table_info(users)').fetchall()}
+    if 'token_version' not in cols:
+        con.execute('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1')
     if not con.execute('SELECT 1 FROM users LIMIT 1').fetchone():
         t=now()
-        users=[('admin@demo.local','Admin Demo','admin','Admin@12345','+000 000 0001'),('agency@demo.local','Maya Brooks','agency','Agency@12345','+000 000 0002'),('candidate@demo.local','Amara Silva','candidate','Candidate@12345','+000 000 0003'),('agency2@demo.local','Owen Reed','agency','Agency@12345','+000 000 0004')]
-        for email,name,role,pw,phone in users: con.execute('INSERT INTO users(email,name,role,password,phone,created) VALUES(?,?,?,?,?,?)',(email,name,role,generate_password_hash(pw),phone,t))
-        con.execute("INSERT INTO agencies(user_id,company,country,address,approved) VALUES(2,'Summit Overseas','UAE','Demo address',1)")
-        con.execute("INSERT INTO agencies(user_id,company,country,address,approved) VALUES(4,'Harbor Talent','Qatar','Demo address',1)")
-        rows=[(3,'Amara Silva','+000 000 0003','candidate@demo.local','Nepal','Hospitality',5,'Dubai','English, Nepali','Customer service, guest relations','Available'),(None,'Noah Reyes','+000 000 0011','noah@example.test','Philippines','Chef / Kitchen',7,'Manila','English, Filipino','Kitchen management, food safety','Pending'),(None,'Lina Das','+000 000 0012','lina@example.test','India','Housekeeping',4,'Mumbai','English, Hindi','Room care, inventory','Selected'),(None,'Elias Khan','+000 000 0013','elias@example.test','Pakistan','Electrician',6,'Lahore','English, Urdu','Wiring, safety inspection','Hold'),(None,'Sofia Cruz','+000 000 0014','sofia@example.test','Philippines','Warehouse',3,'Cebu','English, Filipino','Stock control, logistics','Available')]
-        for uid,name,phone,email,nation,position,exp,loc,languages,skills,status in rows:
-            cur=con.execute('INSERT INTO candidates(user_id,name,phone,email,nationality,position,experience,location,languages,skills,status,approved,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?)',(uid,name,phone,email,nation,position,exp,loc,languages,skills,status,t))
-            cid=cur.lastrowid
-            con.execute('UPDATE candidates SET code=? WHERE id=?',(f'CAN-{cid:05d}',cid))
-            con.execute('INSERT INTO assignments(candidate_id,agency_id,selected_at) VALUES(?,?,?)',(cid,1,t if status=='Selected' else None))
-        con.execute('INSERT INTO assignments(candidate_id,agency_id) VALUES(1,2)')
+        admin_email=os.environ.get('ADMIN_EMAIL','').strip().lower()
+        admin_pw=os.environ.get('ADMIN_PASSWORD','')
+        admin_name=os.environ.get('ADMIN_NAME','Platform Administrator').strip()[:120] or 'Platform Administrator'
+        if admin_email and admin_pw:
+            if not valid_password(admin_pw):
+                raise RuntimeError('ADMIN_PASSWORD does not meet password strength requirements.')
+            con.execute('INSERT INTO users(email,name,role,password,phone,created) VALUES(?,?,?,?,?,?)',(admin_email,admin_name,'admin',generate_password_hash(admin_pw),'',t))
+        elif not IS_PROD and os.environ.get('SEED_DEMO','1')=='1':
+            users=[('admin@demo.local','Admin Demo','admin','Admin@12345','+000 000 0001'),('agency@demo.local','Maya Brooks','agency','Agency@12345','+000 000 0002'),('candidate@demo.local','Amara Silva','candidate','Candidate@12345','+000 000 0003'),('agency2@demo.local','Owen Reed','agency','Agency@12345','+000 000 0004')]
+            for email,name,role,pw,phone in users: con.execute('INSERT INTO users(email,name,role,password,phone,created) VALUES(?,?,?,?,?,?)',(email,name,role,generate_password_hash(pw),phone,t))
+            con.execute("INSERT INTO agencies(user_id,company,country,address,approved) VALUES(2,'Summit Overseas','UAE','Demo address',1)")
+            con.execute("INSERT INTO agencies(user_id,company,country,address,approved) VALUES(4,'Harbor Talent','Qatar','Demo address',1)")
+            rows=[(3,'Amara Silva','+000 000 0003','candidate@demo.local','Nepal','Hospitality',5,'Dubai','English, Nepali','Customer service, guest relations','Available'),(None,'Noah Reyes','+000 000 0011','noah@example.test','Philippines','Chef / Kitchen',7,'Manila','English, Filipino','Kitchen management, food safety','Pending'),(None,'Lina Das','+000 000 0012','lina@example.test','India','Housekeeping',4,'Mumbai','English, Hindi','Room care, inventory','Selected'),(None,'Elias Khan','+000 000 0013','elias@example.test','Pakistan','Electrician',6,'Lahore','English, Urdu','Wiring, safety inspection','Hold'),(None,'Sofia Cruz','+000 000 0014','sofia@example.test','Philippines','Warehouse',3,'Cebu','English, Filipino','Stock control, logistics','Available')]
+            for uid,name,phone,email,nation,position,exp,loc,languages,skills,status in rows:
+                cur=con.execute('INSERT INTO candidates(user_id,name,phone,email,nationality,position,experience,location,languages,skills,status,approved,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?)',(uid,name,phone,email,nation,position,exp,loc,languages,skills,status,t))
+                cid=cur.lastrowid
+                con.execute('UPDATE candidates SET code=? WHERE id=?',(f'CAN-{cid:05d}',cid))
+                con.execute('INSERT INTO assignments(candidate_id,agency_id,selected_at) VALUES(?,?,?)',(cid,1,t if status=='Selected' else None))
+            con.execute('INSERT INTO assignments(candidate_id,agency_id) VALUES(1,2)')
+        else:
+            app.logger.warning('Production database initialized with no users. Set ADMIN_EMAIL and ADMIN_PASSWORD to bootstrap an admin account.')
         con.commit()
     con.close()
 
+def valid_password(p):
+    if not p or len(p)<10 or len(p)>128: return False
+    if p.lower() in COMMON_WEAK_PASSWORDS: return False
+    classes=sum([any(c.islower() for c in p), any(c.isupper() for c in p), any(c.isdigit() for c in p), any(not c.isalnum() for c in p)])
+    return classes>=3 or (len(p)>=14 and classes>=2)
+
 init()
+
+@app.errorhandler(400)
+def bad_request(error):
+    return (error.description if not IS_PROD and getattr(error,'description',None) else 'Invalid request.'), 400
+
+@app.errorhandler(403)
+def forbidden(error):
+    return 'Access denied.', 403
+
+@app.errorhandler(404)
+def not_found(error):
+    return 'Not found.', 404
 
 @app.errorhandler(413)
 def too_large(error):
     return 'Upload too large: each file must be 50 MB or less, and a batch must be 200 MB or less.', 413
+
+@app.errorhandler(429)
+def too_many(error):
+    return 'Too many requests. Please wait a few minutes and try again.', 429
+
+@app.errorhandler(500)
+def server_error(error):
+    return 'An internal server error occurred.', 500
+
+def client_ip():
+    return (request.remote_addr or 'unknown')[:64]
+
+def check_rate_limit(bucket, key, limit, window_sec=900):
+    now_ts=int(time.time())
+    full_key=f'{bucket}:{key}'
+    db=connect()
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        db.execute('DELETE FROM rate_limits WHERE reset_at<=?',(now_ts,))
+        row=db.execute('SELECT count, reset_at FROM rate_limits WHERE key=?',(full_key,)).fetchone()
+        if not row or row['reset_at']<=now_ts:
+            db.execute('INSERT OR REPLACE INTO rate_limits(key,count,reset_at) VALUES(?,?,?)',(full_key,1,now_ts+window_sec))
+            db.commit()
+            return True, 0
+        if row['count']>=limit:
+            db.commit()
+            return False, max(1, row['reset_at']-now_ts)
+        db.execute('UPDATE rate_limits SET count=count+1 WHERE key=?',(full_key,))
+        db.commit()
+        return True, 0
+    except Exception:
+        db.rollback()
+        return True, 0
+
+def clear_rate_limit(bucket, key):
+    run('DELETE FROM rate_limits WHERE key=?',(f'{bucket}:{key}',))
+    commit()
+
+@app.get('/healthz')
+def healthz():
+    query('SELECT 1', one=True)
+    return jsonify(status='ok'), 200
 
 @app.before_request
 def security():
@@ -88,7 +200,9 @@ def security():
         if not session.get('csrf') or not secrets.compare_digest(session['csrf'], request.form.get('_csrf','')): abort(400,'Invalid form token. Refresh the page and try again.')
     if 'uid' in session:
         g.user=query('SELECT * FROM users WHERE id=? AND active=1',(session['uid'],),True)
-        if not g.user: session.clear()
+        if not g.user or g.user['token_version']!=session.get('tver',1):
+            session.clear()
+            g.user=None
     else: g.user=None
     if 'csrf' not in session: session['csrf']=secrets.token_urlsafe(32)
 
@@ -98,7 +212,12 @@ def headers(response):
     response.headers['X-Frame-Options']='DENY'
     response.headers['Referrer-Policy']='same-origin'
     response.headers['Cache-Control']='no-store'
-    response.headers['Content-Security-Policy']="default-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; form-action 'self'; frame-ancestors 'none'"
+    response.headers['Permissions-Policy']='camera=(), microphone=(), geolocation=()'
+    response.headers['Cross-Origin-Opener-Policy']='same-origin'
+    if FORCE_HTTPS or request.is_secure:
+        response.headers['Strict-Transport-Security']='max-age=31536000; includeSubDomains'
+    if 'Content-Security-Policy' not in response.headers:
+        response.headers['Content-Security-Policy']="default-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; form-action 'self'; frame-ancestors 'none'"
     return response
 
 @app.teardown_appcontext
@@ -107,7 +226,7 @@ def close_db(e):
 
 @app.context_processor
 def context():
-    return dict(user=g.get('user'),csrf=session.get('csrf'),statuses=STATUSES,stages=STAGES,categories=CATEGORIES)
+    return dict(user=g.get('user'),csrf=session.get('csrf'),statuses=STATUSES,stages=STAGES,categories=CATEGORIES,is_production=IS_PROD)
 
 def role(*roles):
     def deco(fn):
@@ -144,19 +263,31 @@ def activity(cid,kind,detail,remarks='',aid=None):
     run('INSERT INTO activities(candidate_id,agency_id,actor_id,kind,detail,remarks,created) VALUES(?,?,?,?,?,?,?)',(cid,aid,g.user['id'],kind,detail,remarks[:1000],now()))
 
 def commit(): connect().commit()
-def back(): return redirect(request.referrer if request.referrer and request.referrer.startswith(request.host_url) else url_for('dashboard'))
-
-def valid_password(p): return len(p)>=10 and len(p)<=128
+def back():
+    ref=request.referrer
+    if ref:
+        target=urlsplit(ref)
+        host=urlsplit(request.host_url)
+        if target.scheme in ('http','https') and target.netloc==host.netloc:
+            return redirect(ref)
+    return redirect(url_for('dashboard'))
 
 @app.route('/')
 def home(): return render_template('public.html')
 
 @app.post('/contact')
 def contact():
+    if request.form.get('website','').strip():
+        flash('Your message has been saved.')
+        return redirect(url_for('home')+'#contact')
+    allowed, _ = check_rate_limit('contact', client_ip(), 5, 900)
+    if not allowed:
+        flash('Too many enquiries submitted. Please wait a few minutes before trying again.','error')
+        return redirect(url_for('home')+'#contact')
     name=request.form.get('name','').strip()[:120]; email=request.form.get('email','').strip()[:180]; phone=request.form.get('phone','').strip()[:40]; message=request.form.get('message','').strip()[:4000]
     if not name or '@' not in email or not message: flash('Please provide your name, email and message.','error')
     else:
-        run('INSERT INTO contacts(name,email,phone,message,created) VALUES(?,?,?,?,?)',(name,email,phone,message,now())); notify_admin('New website contact message from '+name+'.'); commit(); flash('Your message has been saved for the local admin team.')
+        run('INSERT INTO contacts(name,email,phone,message,created) VALUES(?,?,?,?,?)',(name,email,phone,message,now())); notify_admin('New website contact message from '+name+'.'); commit(); flash('Your message has been saved for the admin team.')
     return redirect(url_for('home')+'#contact')
 
 @app.get('/enquiries')
@@ -182,13 +313,20 @@ def generated_cv(cid):
 def login(kind):
     if kind not in ('admin','candidate','agency'): abort(404)
     if request.method=='POST':
-        email=request.form.get('email','').strip().lower(); pw=request.form.get('password','')
+        email=request.form.get('email','').strip().lower()[:180]; pw=request.form.get('password','')
+        ip=client_ip()
+        ok_ip, _ = check_rate_limit('login_ip', ip, 20, 900)
+        ok_acct, _ = check_rate_limit('login_acct', f'{ip}:{email}', 5, 900)
+        if not ok_ip or not ok_acct:
+            flash('Too many sign-in attempts. Please wait 15 minutes and try again.','error')
+            return render_template('auth.html',kind=kind,mode='login'), 429
         u=query('SELECT * FROM users WHERE email=? AND role=? AND active=1',(email,kind),True)
         if u and check_password_hash(u['password'],pw):
             if kind=='agency' and not query('SELECT id FROM agencies WHERE user_id=? AND approved=1',(u['id'],),True):
                 flash('Your agency account is awaiting admin approval.','error')
             else:
-                session.clear(); session['uid']=u['id']; session['csrf']=secrets.token_urlsafe(32); session.permanent=True
+                clear_rate_limit('login_acct', f'{ip}:{email}')
+                session.clear(); session['uid']=u['id']; session['tver']=u['token_version']; session['csrf']=secrets.token_urlsafe(32); session.permanent=True
                 return redirect(url_for('dashboard'))
         else: flash('Invalid email or password.','error')
     return render_template('auth.html',kind=kind,mode='login')
@@ -197,8 +335,12 @@ def login(kind):
 def register(kind):
     if kind not in ('candidate','agency'): abort(404)
     if request.method=='POST':
+        allowed, _ = check_rate_limit('register', client_ip(), 5, 900)
+        if not allowed:
+            flash('Too many registration attempts. Please wait 15 minutes and try again.','error')
+            return render_template('auth.html',kind=kind,mode='register'), 429
         name=request.form.get('name','').strip()[:120]; email=request.form.get('email','').strip().lower()[:180]; phone=request.form.get('phone','').strip()[:40]; pw=request.form.get('password',''); position=request.form.get('position','').strip()[:100]; nationality=request.form.get('nationality','').strip()[:80]
-        if not all((name,email,phone,pw)) or '@' not in email or not valid_password(pw) or (kind=='candidate' and not all((position,nationality))): flash('Complete all required fields; password must have at least 10 characters.','error')
+        if not all((name,email,phone,pw)) or '@' not in email or not valid_password(pw) or (kind=='candidate' and not all((position,nationality))): flash('Complete all required fields; password must be at least 10 characters with uppercase, lowercase, and a number or symbol.','error')
         else:
             try:
                 cur=run('INSERT INTO users(email,password,role,name,phone,created) VALUES(?,?,?,?,?,?)',(email,generate_password_hash(pw),kind,name,phone,now())); uid=cur.lastrowid
@@ -348,11 +490,37 @@ def interview(cid):
     run('INSERT INTO interviews(candidate_id,agency_id,actor_id,date,result,remarks,completed,created) VALUES(?,?,?,?,?,?,?,?)',(cid,agency_id(),g.user['id'],date,result,remarks,int(completed),now()))
     activity(cid,'Interview',('Completed' if completed else 'Scheduled')+f' · {date} · {result}',remarks,agency_id()); notify_admin('Interview '+('completed' if completed else 'scheduled')+f' for candidate {cid}.'); notify_candidate(cid,'An interview was '+('completed' if completed else 'scheduled')+f' for {date}.'); commit(); flash('Interview recorded.'); return back()
 
+def valid_file_signature(path, ext):
+    with path.open('rb') as fh:
+        head = fh.read(32)
+    if ext == 'pdf':
+        return head.startswith(b'%PDF-')
+    if ext == 'png':
+        return head.startswith(b'\x89PNG\r\n\x1a\n')
+    if ext in ('jpg', 'jpeg'):
+        return head.startswith(b'\xff\xd8\xff')
+    if ext == 'doc':
+        return head.startswith(b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1')
+    if ext == 'docx':
+        if not head.startswith(b'PK\x03\x04'):
+            return False
+        try:
+            with zipfile.ZipFile(path) as zf:
+                return 'word/document.xml' in zf.namelist()
+        except zipfile.BadZipFile:
+            return False
+    if ext in ('mp4', 'mov'):
+        return len(head) >= 12 and head[4:8] in (b'ftyp', b'moov', b'mdat', b'wide', b'free')
+    if ext == 'webm':
+        return head.startswith(b'\x1a\x45\xdf\xa3')
+    return False
+
 @app.post('/candidate/<int:cid>/upload')
 @role('admin','candidate')
 def upload(cid):
     if not can_view(cid): abort(403)
-    files=request.files.getlist('file'); category=request.form.get('category','Other')[:50]
+    files=request.files.getlist('file'); category=request.form.get('category','Other').strip()
+    if category not in UPLOAD_CATEGORIES: abort(400)
     if not files or any(not f.filename for f in files): flash('Choose one or more files.','error'); return back()
     if len(files)>MAX_UPLOAD_FILES: flash('Choose no more than 10 files per upload.','error'); return back()
     prepared=[]
@@ -374,12 +542,13 @@ def upload(cid):
                     if size>MAX_UPLOAD_FILE or total>MAX_UPLOAD_BATCH: raise ValueError('Each file must be 50 MB or less and the batch must be 200 MB or less.')
                     out.write(chunk)
             if not size: raise ValueError('Empty files cannot be uploaded.')
+            if not valid_file_signature(path, ext): raise ValueError(f'File contents do not match .{ext} format.')
             run('INSERT INTO documents(candidate_id,uploader_id,name,stored,category,agency_access,created) VALUES(?,?,?,?,?,?,?)',(cid,g.user['id'],filename,stored,category,int(shared),now()))
             activity(cid,'Document','File uploaded: '+filename)
         notify_admin(f'{len(prepared)} {category} file(s) uploaded for candidate {cid}.')
         if shared:
             for a in query('SELECT ag.user_id FROM assignments x JOIN agencies ag ON ag.id=x.agency_id WHERE x.candidate_id=?',(cid,)): notify(a['user_id'],'Shared candidate documents were updated.')
-        commit(); flash('File uploaded to private local storage.' if len(prepared)==1 else f'{len(prepared)} files uploaded to private local storage.')
+        commit(); flash('File uploaded to private storage.' if len(prepared)==1 else f'{len(prepared)} files uploaded to private storage.')
     except Exception as e:
         connect().rollback()
         for path in paths: path.unlink(missing_ok=True)
@@ -393,7 +562,9 @@ def file(docid):
     if not d or not can_view(d['candidate_id']) or (g.user['role']=='agency' and not d['agency_access']): abort(404)
     path=FILES / d['stored']
     if not path.is_file(): abort(404)
-    return send_file(path,as_attachment=request.args.get('download')=='1',download_name=d['name'],conditional=True)
+    ext=d['stored'].rsplit('.',1)[-1].lower() if '.' in d['stored'] else ''
+    as_attachment = request.args.get('download')=='1' or ext not in INLINE_PREVIEW_ALLOWED
+    return send_file(path,as_attachment=as_attachment,download_name=d['name'],conditional=True)
 
 @app.post('/file/<int:docid>/delete')
 @role('admin','candidate')
@@ -458,8 +629,15 @@ def notifications():
 def password():
     if request.method=='POST':
         old=request.form.get('old',''); new=request.form.get('new','')
-        if not check_password_hash(g.user['password'],old) or not valid_password(new): flash('Check your current password and use at least 10 characters.','error')
-        else: run('UPDATE users SET password=? WHERE id=?',(generate_password_hash(new),g.user['id'])); commit(); flash('Password changed.'); return redirect(url_for('dashboard'))
+        if not check_password_hash(g.user['password'],old) or not valid_password(new): flash('Check your current password and use at least 10 characters with uppercase, lowercase, and a number or symbol.','error')
+        else:
+            new_ver = g.user['token_version'] + 1
+            run('UPDATE users SET password=?, token_version=? WHERE id=?',(generate_password_hash(new),new_ver,g.user['id']))
+            commit()
+            session['tver'] = new_ver
+            session['csrf'] = secrets.token_urlsafe(32)
+            flash('Password changed.')
+            return redirect(url_for('dashboard'))
     return render_template('password.html')
 
 @app.get('/export')
@@ -476,5 +654,8 @@ def export():
 
 if __name__=='__main__':
     from waitress import serve
-    print('Angelos Group recruitment platform running at http://127.0.0.1:8765',flush=True)
-    serve(app,host='127.0.0.1',port=8765,threads=8)
+    host = os.environ.get('HOST', '0.0.0.0' if IS_PROD else '127.0.0.1')
+    port = int(os.environ.get('PORT', '8765'))
+    threads = int(os.environ.get('THREADS', '8'))
+    print(f'Angelos Group recruitment platform running at http://{host}:{port} ({APP_ENV})', flush=True)
+    serve(app, host=host, port=port, threads=threads)
